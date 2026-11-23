@@ -18,14 +18,18 @@ from typing import Any, Iterable
 EXPORT_FORMATS = ("TXT", "MD", "DOCX", "PDF", "JSON")
 MAX_DOCX_CHARACTERS = 2_000_000
 MAX_PDF_PAGES = 1000
+PDF_GROUP_GAP_SECONDS = 2.0
+MAX_PDF_GROUP_CHARACTERS = 6000
 TITLE = "Транскрипция встречи Zoom"
+INFERRED_NAME_NOTE = "имя восстановлено по соседним репликам"
+# Retained for archived RTMS sessions; desktop capture has its own note below.
 TIMING_NOTE = (
     "Метки реплик приблизительные. "
     "Участник определяется по идентификатору источника Zoom; общий микрофон не разделяется на людей. "
     "Предварительный текст может измениться. Пропуски аудио перечислены отдельно."
 )
 _SENSITIVE = re.compile(r"secret|token|password|authorization|credential|signature|passcode|join_url|meeting_url", re.I)
-_SEGMENT_FIELDS = ("id", "speaker_id", "display_name", "start", "end", "text", "status", "source_epoch", "attribution")
+_SEGMENT_FIELDS = ("id", "speaker_id", "display_name", "start", "end", "text", "status", "source_epoch", "attribution", "attribution_reason")
 
 
 def format_time(seconds: float) -> str:
@@ -83,8 +87,11 @@ def _record(segment: Any) -> dict:
 
 
 def _label(record: dict) -> str:
+    name = record["display_name"]
+    if record.get("attribution") == "inferred_gap_fill":
+        name += f" ({INFERRED_NAME_NOTE})"
     return (f"[{format_time(record['start'])} - {format_time(record['end'])}] "
-            f"{record['display_name']} [ID {record['speaker_id']}; "
+            f"{name} [ID {record['speaker_id']}; "
             f"epoch {record['source_epoch']}; {record['status']}; {record.get('attribution') or 'zoom_source_id'}; segment {record['id']}]")
 
 
@@ -102,10 +109,11 @@ def _events(store: Any) -> Iterable[dict]:
 
 
 def _timing_note(metadata: dict) -> str:
-    if metadata.get("capture_mode") == "desktop_loopback":
+    if metadata.get("capture_mode") == "desktop_loopback" or metadata.get("time_basis") == "local_capture":
         return ("Время от включения локального захвата; более ранняя речь недоступна. "
                 "Звук выбранного выхода Windows смешанный. ID локальные, это не Zoom ID. "
                 "zoom_ocr_hint — имя с экрана в настроенной области Speaker View (OCR, возможны ошибки), "
+                "inferred_gap_fill — имя предположено по соседним подтверждённым репликам, "
                 "local_microphone — ваш микрофон, unattributed_mix — имя неизвестно, "
                 "manual — имя исправлено пользователем. Одновременная речь не разделяется. "
                 "Аудио и видео не сохранялись; распознавание выполнялось на этом компьютере.")
@@ -230,7 +238,99 @@ def _wrapped(text: str, width: float, font: str, size: int) -> Iterable[str]:
         yield line.rstrip()
 
 
+def _pdf_time(seconds: float) -> str:
+    """Whole elapsed seconds, independent of the exporting computer's timezone."""
+    value = max(0, math.floor(seconds))
+    hours, value = divmod(value, 3600)
+    minutes, whole = divmod(value, 60)
+    return f"{hours:02d}:{minutes:02d}:{whole:02d}"
+
+
+def _pdf_date(metadata: dict) -> str | None:
+    value = metadata.get("started_at_utc")
+    if not isinstance(value, str):
+        return None
+    try:
+        started = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return f"Дата захвата: {started:%d.%m.%Y} (время не указано)"
+    # Do not silently reinterpret a UTC timestamp as the exporter machine's local time.
+    offset = started.utcoffset()
+    if offset is None:
+        zone = "часовой пояс не указан"
+    elif offset.total_seconds() == 0:
+        zone = "UTC"
+    else:
+        total = int(offset.total_seconds())
+        sign = "+" if total >= 0 else "−"
+        hours, remainder = divmod(abs(total), 3600)
+        minutes, seconds = divmod(remainder, 60)
+        zone = f"UTC{sign}{hours:02d}:{minutes:02d}"
+        if seconds:
+            zone += f":{seconds:02d}"
+    return f"Начало захвата: {started:%d.%m.%Y · %H:%M} ({zone})"
+
+
+def _pdf_clock_note(metadata: dict) -> str:
+    if metadata.get("time_basis") == "track":
+        return "Время от начала каждой дорожки; единой шкалы встречи нет."
+    if metadata.get("time_basis") == "meeting":
+        return "Время от начала встречи."
+    return "Время от начала захвата. Более ранняя речь не включена."
+
+
+def _pdf_turns(store: Any) -> Iterable[dict]:
+    """Group nearby pieces in one pass; keep at most one bounded group in memory.
+
+    A source, epoch, exact name, attribution or status change starts a new turn.
+    Diagnostic reasons do not split the same speaker's sentence. A single input
+    segment may exceed the group cap and is passed through without an extra copy.
+    """
+    current = None
+    key = None
+    for value in store.iter_segments():
+        record = _record(value)
+        candidate_key = tuple(record.get(field) for field in (
+            "speaker_id", "display_name", "source_epoch", "attribution", "status"))
+        text = record["text"].strip()
+        if not text:
+            if current is not None:
+                yield current
+                current = None
+            key = None
+            continue
+        if (current is not None and key == candidate_key
+                and 0 <= record["start"] - current["end"] <= PDF_GROUP_GAP_SECONDS
+                and len(current["text"]) + 1 + len(text) <= MAX_PDF_GROUP_CHARACTERS):
+            current["text"] += " " + text
+            current["end"] = record["end"]
+        else:
+            if current is not None:
+                yield current
+            current = {**record, "text": text}
+            key = candidate_key
+    if current is not None:
+        yield current
+
+
+def _pdf_incomplete(metadata: dict) -> bool:
+    if metadata.get("partial_transcript") is True or metadata.get("session_error"):
+        return True
+    for group in ("capture_metrics", "pipeline_metrics"):
+        values = metadata.get(group, {})
+        if not isinstance(values, dict):
+            continue
+        for field in ("dropped_seconds", "hardware_overflows", "clock_discontinuities"):
+            value = values.get(field)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+                return True
+    return False
+
+
 def _pdf(store: Any, stream: Any, metadata: dict) -> None:
+    """Reader-facing PDF. Technical metadata remains in the other export formats."""
     from reportlab.lib.pagesizes import A4
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
@@ -243,32 +343,106 @@ def _pdf(store: Any, stream: Any, metadata: dict) -> None:
     canvas.setAuthor("")
     canvas.setCreator("GigaAM Zoom Transcriber")
     width, height = A4
-    margin, bottom, y, page = 48, 48, height - 48, 1
+    margin, bottom, y, page = 48, 50, height - 52, 1
+    body_x = margin + 86
+    body_width = width - margin - body_x
+    ink, muted, accent = "#26323B", "#697782", "#294C60"
 
     def footer():
+        canvas.setFillColor(muted)
         canvas.setFont(font, 8)
-        canvas.drawRightString(width - margin, 25, str(page))
+        canvas.drawRightString(width - margin, 27, str(page))
 
-    for paragraph, size in _lines(store, metadata):
-        if paragraph.startswith("[") and y - 60 < bottom:
-            footer()
-            canvas.showPage()
-            page += 1
-            if page > MAX_PDF_PAGES:
-                raise ValueError("PDF превышает 1000 страниц. Экспортируйте длинную встречу в TXT или JSON.")
-            y = height - margin
-        for line in _wrapped(paragraph, width - 2 * margin, font, size):
-            if y - size * 1.4 < bottom:
-                footer()
-                canvas.showPage()
-                page += 1
-                if page > MAX_PDF_PAGES:
-                    raise ValueError("PDF превышает 1000 страниц. Экспортируйте длинную встречу в TXT или JSON.")
-                y = height - margin
-            canvas.setFont(font, size)
-            canvas.drawString(margin, y, line)
-            y -= size * 1.4
-        y -= 8
+    def new_page():
+        nonlocal y, page
+        footer()
+        if page >= MAX_PDF_PAGES:
+            raise ValueError("PDF превышает 1000 страниц. Экспортируйте длинную встречу в TXT или JSON.")
+        canvas.showPage()
+        page += 1
+        canvas.setFillColor(muted)
+        canvas.setFont(font, 8)
+        canvas.drawString(margin, height - 33, TITLE)
+        canvas.setStrokeColor("#DCE2E6")
+        canvas.line(margin, height - 42, width - margin, height - 42)
+        y = height - 64
+
+    def reserve(points):
+        if y - points < bottom:
+            new_page()
+
+    def line(text, x, size=10.5, color=ink, leading=15.5):
+        nonlocal y
+        reserve(leading)
+        canvas.setFillColor(color)
+        canvas.setFont(font, size)
+        canvas.drawString(x, y, text)
+        y -= leading
+
+    def paragraph(text, x, available, size=10.5, color=ink, leading=15.5):
+        for part in _wrapped(text, available, font, size):
+            line(part, x, size, color, leading)
+
+    paragraph(TITLE, margin, width - 2 * margin, size=21, color=accent, leading=28)
+    date = _pdf_date(metadata)
+    if date:
+        paragraph(date, margin, width - 2 * margin, size=9, color=muted, leading=14)
+    paragraph(_pdf_clock_note(metadata), margin, width - 2 * margin, size=9, color=muted, leading=14)
+    y -= 8
+    canvas.setStrokeColor("#DCE2E6")
+    canvas.line(margin, y, width - margin, y)
+    y -= 22
+    if _pdf_incomplete(metadata):
+        paragraph("Транскрипция неполная: часть речи могла не сохраниться.",
+                  margin, width - 2 * margin, size=9, color="#805A28", leading=14)
+        y -= 12
+
+    found = False
+    for turn in _pdf_turns(store):
+        found = True
+        name_lines = list(_wrapped(turn["display_name"], body_width, font, 11))
+        notes = []
+        if turn.get("attribution") == "inferred_gap_fill":
+            notes.append(INFERRED_NAME_NOTE.capitalize() + ".")
+        elif turn.get("attribution") == "manual":
+            notes.append("Имя исправлено вручную.")
+        if turn["status"] != "final":
+            notes.append("Предварительный текст; возможны изменения.")
+        # Keep an ordinary heading with its first two lines of text.
+        reserve(min(100, len(name_lines) * 15 + len(notes) * 15 + 32))
+        canvas.setFillColor(muted)
+        canvas.setFont(font, 8.5)
+        canvas.drawString(margin, y, _pdf_time(turn["start"]))
+        if math.floor(turn["end"]) > math.floor(turn["start"]):
+            canvas.drawString(margin, y - 13, "— " + _pdf_time(turn["end"]))
+        for name_line in name_lines:
+            line(name_line, body_x, size=11, color=accent, leading=15)
+        for note in notes:
+            paragraph(note, body_x, body_width, size=8.5, color=muted, leading=12)
+        y -= 4
+        paragraph(turn["text"], body_x, body_width)
+        y -= 16
+    if not found:
+        paragraph("В этом сеансе нет сохранённого текста.", margin, width - 2 * margin)
+
+    gaps_found = False
+    for event in _events(store):
+        if event.get("kind") != "audio_gap":
+            continue
+        try:
+            start, end = float(event["start"]), float(event["end"])
+            valid = math.isfinite(start) and math.isfinite(end) and 0 <= start <= end
+        except (KeyError, TypeError, ValueError):
+            valid = False
+        if not gaps_found:
+            reserve(65)
+            y -= 5
+            paragraph("Пропуски аудио", margin, width - 2 * margin, size=12, color=accent, leading=19)
+            paragraph("В этих интервалах часть речи могла не попасть в текст.",
+                      margin, width - 2 * margin, size=9, color=muted, leading=14)
+            gaps_found = True
+        text = f"{_pdf_time(start)} — {_pdf_time(end)}" if valid else "Интервал не установлен."
+        paragraph(text, margin, width - 2 * margin, size=9, color=muted, leading=14)
     footer()
     canvas.save()
 
