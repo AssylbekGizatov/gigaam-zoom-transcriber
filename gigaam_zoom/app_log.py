@@ -244,8 +244,9 @@ def log_ocr_frame(frame) -> None:
             _write("ocr_backend_error", info)
 
 
-def log_attribution(window_start_ms, window_end_ms, candidates, chosen, reason, *, segment_id=None):
-    """Record weighted OCR evidence on the capture clock. Real names require explicit opt-in."""
+def log_attribution(window_start_ms, window_end_ms, candidates, chosen, reason, *, segment_id=None,
+                    score_kind="weighted_ms"):
+    """Record OCR support or time distance. Real names require explicit opt-in."""
     def label(name):
         if _verbose:
             return _hide_home(name)[:512]
@@ -254,9 +255,11 @@ def log_attribution(window_start_ms, window_end_ms, candidates, chosen, reason, 
 
     if not all(isinstance(t, (int, float)) and math.isfinite(t) for t in (window_start_ms, window_end_ms)):
         return
+    if score_kind not in {"weighted_ms", "distance_ms"}:
+        return
     with _lock:
         fields = {"window_ms": [round(window_start_ms), round(window_end_ms)],
-                  "candidates": [{"speaker": label(name), "weighted_ms": round(weight, 2)}
+                  "candidates": [{"speaker": label(name), score_kind: round(weight, 2)}
                                  for name, weight in candidates if isinstance(name, str) and name
                                  and isinstance(weight, (int, float)) and math.isfinite(weight) and weight >= 0],
                   "chosen": label(chosen) if isinstance(chosen, str) and chosen else None,

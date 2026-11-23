@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from gigaam_zoom.exports import EXPORT_FORMATS, INFERRED_NAME_NOTE, export_transcript, format_time
+from gigaam_zoom.exports import EXPORT_FORMATS, INFERRED_NAME_NOTE, _pdf_turns, export_transcript, format_time
 
 
 class FakeStore:
@@ -49,7 +49,143 @@ class ProvenanceStore(FakeStore):
             yield row
 
 
+class PdfStore:
+    def __init__(self, rows, metadata=None, events=()):
+        self.rows, self.metadata, self.events = rows, metadata or {}, events
+        self.calls = 0
+
+    def get_metadata(self):
+        return self.metadata
+
+    def iter_segments(self):
+        self.calls += 1
+        if self.calls != 1:
+            raise AssertionError("PDF read the transcript more than once")
+        yield from self.rows
+
+    def iter_events(self):
+        yield from self.events
+
+
+def pdf_row(index, text, **changes):
+    return {"id": "INTERNAL_SEGMENT_" + str(index), "speaker_id": "INTERNAL_SOURCE",
+            "display_name": "Алия", "start": index, "end": index + .8, "text": text,
+            "status": "final", "source_epoch": "INTERNAL_EPOCH", "attribution": "zoom_ocr_hint",
+            "attribution_reason": "INTERNAL_REASON", **changes}
+
+
 class ExportTests(unittest.TestCase):
+    def test_pdf_groups_word_fragments_and_omits_technical_metadata(self):
+        from pypdf import PdfReader
+
+        words = ["Қазақ", "тілі.", "Русский.", "English <xml> & **text**."]
+        rows = [pdf_row(index, word, attribution_reason=f"reason_{index}") for index, word in enumerate(words)]
+        store = PdfStore(rows, {
+            "started_at_utc": "2026-11-23T09:45:00+05:30", "time_basis": "local_capture",
+            "debug_data": "SHOULD_NOT_APPEAR" * 4000, "secret": "PRIVATE_SECRET",
+        }, [{"kind": "participant_event", "event": "PRIVATE_EVENT", "display_name": "PRIVATE_EVENT_NAME"}])
+        with tempfile.TemporaryDirectory() as directory:
+            path = export_transcript(store, Path(directory) / "readable.pdf", "PDF")
+            reader = PdfReader(path)
+            text = " ".join(" ".join(page.extract_text() for page in reader.pages).split())
+        self.assertEqual(len(reader.pages), 1)
+        self.assertEqual(text.count("Алия"), 1)
+        self.assertIn(" ".join(words), text)
+        self.assertIn("23.11.2026 · 09:45 (UTC+05:30)", text)
+        self.assertIn("00:00:00", text)
+        for marker in ("INTERNAL_", "SHOULD_NOT_APPEAR", "PRIVATE_", "Метаданные:", "[ID",
+                       "epoch", "zoom_ocr_hint", "reason_", "События и пропуски"):
+            self.assertNotIn(marker, text)
+        self.assertEqual(store.calls, 1)
+
+    def test_pdf_grouping_respects_source_epoch_name_provenance_status_and_long_gaps(self):
+        rows = [pdf_row(0, "один"), pdf_row(1, "два", attribution_reason="different_reason"),
+                pdf_row(2, "три", source_epoch="next_epoch"),
+                pdf_row(3, "четыре", source_epoch="next_epoch", speaker_id="another_source"),
+                pdf_row(4, "пять", source_epoch="next_epoch", speaker_id="another_source", display_name="Ерлан"),
+                pdf_row(5, "шесть", source_epoch="next_epoch", speaker_id="another_source", display_name="Ерлан", attribution="manual"),
+                pdf_row(6, "семь", source_epoch="next_epoch", speaker_id="another_source", display_name="Ерлан", attribution="manual", status="preliminary"),
+                pdf_row(10, "восемь", source_epoch="next_epoch", speaker_id="another_source", display_name="Ерлан", attribution="manual", status="preliminary")]
+        self.assertEqual([row["text"] for row in _pdf_turns(PdfStore(rows))],
+                         ["один два", "три", "четыре", "пять", "шесть", "семь", "восемь"])
+
+    def test_pdf_grouping_starts_output_before_consuming_an_entire_speaker_turn(self):
+        visited = []
+        def rows():
+            for index in range(100_000):
+                visited.append(index)
+                if len(visited) > 10:
+                    raise AssertionError("The renderer materialized a complete speaker turn")
+                yield pdf_row(index, "слово")
+        with patch("gigaam_zoom.exports.MAX_PDF_GROUP_CHARACTERS", 32):
+            first = next(iter(_pdf_turns(PdfStore(rows()))))
+        self.assertLessEqual(len(first["text"]), 32)
+        self.assertEqual(len(visited), 6)
+
+    def test_pdf_dates_do_not_invent_a_timezone_or_time_of_day(self):
+        from pypdf import PdfReader
+
+        cases = (("2026-11-23T09:45:00", "09:45 (часовой пояс не указан)"),
+                 ("2026-11-23", "Дата захвата: 23.11.2026 (время не указано)"),
+                 ("not-a-date-private-value", None))
+        with tempfile.TemporaryDirectory() as directory:
+            for index, (date, expected) in enumerate(cases):
+                with self.subTest(date=date):
+                    store = PdfStore([pdf_row(1, "Текст.")], {"started_at_utc": date})
+                    path = export_transcript(store, Path(directory) / f"date-{index}.pdf", "PDF")
+                    text = " ".join(PdfReader(path).pages[0].extract_text().split())
+                    if expected:
+                        self.assertIn(expected, text)
+                    else:
+                        self.assertNotIn("Начало захвата:", text)
+                    self.assertNotIn("UTC", text)
+                    self.assertNotIn("private-value", text)
+
+    def test_pdf_incomplete_and_gap_notes_are_human_readable_without_raw_errors(self):
+        from pypdf import PdfReader
+
+        store = PdfStore([pdf_row(0, "Сохранённый текст.")],
+                         {"partial_transcript": True, "session_error": "PRIVATE_EXCEPTION_TRACEBACK"},
+                         [{"kind": "audio_gap", "start": 3.2, "end": 5.9, "reason": "PRIVATE_BACKEND_CODE"},
+                          {"kind": "audio_gap", "start": "PRIVATE_BROKEN_TIME"}])
+        with tempfile.TemporaryDirectory() as directory:
+            path = export_transcript(store, Path(directory) / "partial.pdf", "PDF")
+            text = " ".join(PdfReader(path).pages[0].extract_text().split())
+        self.assertIn("Транскрипция неполная", text)
+        self.assertIn("Пропуски аудио", text)
+        self.assertIn("00:00:03 — 00:00:05", text)
+        self.assertIn("Интервал не установлен", text)
+        self.assertNotIn("PRIVATE_", text)
+
+    def test_pdf_long_paragraph_paginates_without_clipping_or_losing_unicode(self):
+        from pypdf import PdfReader
+        from reportlab.pdfbase import pdfmetrics
+
+        words = [f"слово{index:04}" for index in range(1100)]
+        body = "Қазақ тілі Ә Ғ Қ Ң Ө Ұ Ү Һ І. " + " ".join(words) + " " + "Ж" * 900
+        store = PdfStore([pdf_row(0, body, end=120)])
+        with tempfile.TemporaryDirectory() as directory:
+            path = export_transcript(store, Path(directory) / "long.pdf", "PDF")
+            reader = PdfReader(path)
+            self.assertGreater(len(reader.pages), 2)
+            pages = []
+            for page in reader.pages:
+                def check_bounds(text, cm, tm, font, size):
+                    if not text.strip():
+                        return
+                    self.assertGreaterEqual(tm[5], 25)
+                    self.assertLessEqual(tm[5], float(page.mediabox.height) - 20)
+                    for line in text.splitlines():
+                        self.assertLessEqual(tm[4] + pdfmetrics.stringWidth(line, "GigaAMZoomDejaVu", size),
+                                             float(page.mediabox.width) - 40 + .1)
+                pages.append(page.extract_text(visitor_text=check_bounds))
+            text = " ".join(pages)
+        for word in words:
+            self.assertIn(word, text)
+        self.assertIn("Қазақ тілі Ә Ғ Қ Ң Ө Ұ Ү Һ І.", text)
+        self.assertEqual(text.count("Ж"), 900)
+        self.assertEqual(store.calls, 1)
+
     def test_inferred_names_are_marked_in_human_exports_without_relabelling_other_rows(self):
         from docx import Document
         from pypdf import PdfReader
@@ -65,16 +201,22 @@ class ExportTests(unittest.TestCase):
                     else:
                         text = path.read_text(encoding="utf-8")
                     text = " ".join(text.split())
-                    self.assertIn(f"ВосстановленноеИмя ({INFERRED_NAME_NOTE}) [ID", text)
-                    self.assertEqual(text.count(INFERRED_NAME_NOTE), 1)
+                    if kind == "PDF":
+                        self.assertIn("ВосстановленноеИмя " + INFERRED_NAME_NOTE.capitalize(), text)
+                        self.assertIn("Имя исправлено вручную", text)
+                        self.assertNotIn("[ID", text)
+                        self.assertNotIn("inferred_gap_fill", text)
+                    else:
+                        self.assertIn(f"ВосстановленноеИмя ({INFERRED_NAME_NOTE}) [ID", text)
+                        self.assertIn("inferred_gap_fill", text)
+                        self.assertIn("ID локальные, это не Zoom ID", text)
+                        self.assertIn("имя с экрана", text)
+                        self.assertIn("имя предположено по соседним подтверждённым репликам", text)
+                    self.assertEqual(text.casefold().count(INFERRED_NAME_NOTE), 1)
                     for name in ("ПрямоеИмя", "ИсправленноеИмя", "АрхивноеИмя"):
-                        self.assertIn(name + " [ID", text)
+                        self.assertIn(name + (" [ID" if kind != "PDF" else ""), text)
                     for index in range(4):
                         self.assertIn(f"Реплика {index} сохранена.", text)
-                    self.assertIn("inferred_gap_fill", text)
-                    self.assertIn("ID локальные, это не Zoom ID", text)
-                    self.assertIn("имя с экрана", text)
-                    self.assertIn("имя предположено по соседним подтверждённым репликам", text)
                     self.assertNotIn("Участник определяется по идентификатору источника Zoom", text)
                     self.assertNotIn("RTMS", text)
 

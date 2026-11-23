@@ -35,6 +35,18 @@ def test_capture_attempt_logs_only_method_and_evidence(tmp_path):
                                        {"method": "printwindow", "evidence": "ok"}]
 
 
+def test_nearest_decision_distances_use_capture_clock_and_hide_names(tmp_path):
+    path = app_log.configure_logging(directory=tmp_path)
+    app_log.log_attribution(1000, 11000, [("Имя из OCR", 125), ("Second", 825)],
+                            "Имя из OCR", "nearest_ocr", score_kind="distance_ms")
+    text = path.read_text(encoding="utf-8")
+    row = json.loads(text.splitlines()[-1])
+    assert "Имя из OCR" not in text and "Second" not in text
+    assert [entry["distance_ms"] for entry in row["candidates"]] == [125, 825]
+    assert row["chosen"] == row["candidates"][0]["speaker"]
+    assert "weighted_ms" not in text
+
+
 def test_logs_allowlist_frame_and_strip_sensitive_exception_messages(tmp_path):
     path = app_log.configure_logging(directory=tmp_path)
     word = "Alice Johnson"

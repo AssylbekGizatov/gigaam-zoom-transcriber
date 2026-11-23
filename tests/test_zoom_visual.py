@@ -36,9 +36,11 @@ def test_bad_crops_do_not_create_people(lines):
 
 def test_stability_switch_failure_and_names_are_separate_identities():
     stabilizer = NameStabilizer("session")
-    assert stabilizer.observe(["Alice"], 1000).evidence == "ocr_confirming"
+    first = stabilizer.observe(["Alice"], 1000)
+    assert first.evidence == "ocr_confirming" and first.recognized_name == "Alice"
     alice = stabilizer.observe(["Alice"], 1500)
     assert alice.display_name == "Alice"
+    assert first.source_id == alice.source_id
     assert alice.observed_at_ms == 1500  # Confirmation never backfills first reading.
     assert stabilizer.observe(["Bob"], 2000).display_name is None
     bob = stabilizer.observe(["Bob"], 2500)
@@ -292,6 +294,19 @@ def test_slow_frames_keep_capture_time_and_confirm_with_adaptive_age(monkeypatch
     finally:
         sampler.close()
     assert calls == ["init", "close"]
+
+
+def test_readable_slow_ocr_is_preserved_for_audio_history(monkeypatch):
+    _sampler_fixture(monkeypatch, latency=11_000)
+    sampler = VisualSampler(VisualSpeakerConfig((0, 0, .5, .1)), "session")
+    try:
+        frame = sampler.sample()
+        assert frame.observation.observed_at_ms == 1000
+        assert frame.observation.recognized_name == "Alice"
+        assert frame.parser_reason == "accepted"
+        assert frame.max_age_ms == 10_000
+    finally:
+        sampler.close()
 
 
 def test_uniform_capture_is_distinct_from_ocr_no_text(monkeypatch):

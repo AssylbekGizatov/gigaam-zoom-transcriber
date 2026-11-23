@@ -365,9 +365,15 @@ class AttributionPersistenceTests(unittest.TestCase):
                     # Markdown escapes underscores; compare meaningful provenance
                     # after removing its escapes rather than implementation markup.
                     text = text.replace("\\_", "_")
-                    for value in ("zoom_ocr_hint", "manual", "Алия", "Исправлено вручную"):
+                    for value in ("Алия", "Исправлено вручную", "Legacy", "Қазақ"):
                         self.assertIn(value, text, kind)
-                    if kind != "JSON":
+                    if kind == "PDF":
+                        for technical in ("zoom_ocr_hint", "manual", "local:zoom-ocr:", "schema_version"):
+                            self.assertNotIn(technical, text)
+                    else:
+                        for code in ("zoom_ocr_hint", "manual"):
+                            self.assertIn(code, text, kind)
+                    if kind not in ("JSON", "PDF"):
                         self.assertIn("это не Zoom ID", text, kind)
                 doc = json.loads((folder / "export.json").read_text(encoding="utf-8"))
                 self.assertEqual(doc["segments"][1]["attribution"], "zoom_ocr_hint")

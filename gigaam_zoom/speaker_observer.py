@@ -24,12 +24,17 @@ class SpeakerObservation:
     evidence: str
     # Windows.Media.Ocr exposes no numeric recognition confidence.
     confidence: float | None = None
-    # First reading awaiting confirmation. display_name stays empty until verified.
+    # First readable name, usable for attribution while the live display confirms it.
     recognized_name: str | None = None
 
     @property
     def status(self) -> str:
+        if self.confidence is not None and (type(self.confidence) not in (float, int)
+                or not math.isfinite(self.confidence) or not 0 < self.confidence <= 1):
+            return "missing"
         if self.evidence == "ocr_speaker_view_hint" and self.display_name:
+            return "ok"
+        if self.evidence == "ocr_confirming" and self.recognized_name:
             return "ok"
         if self.evidence == "ocr_region_occluded":
             return "occluded"
@@ -87,7 +92,7 @@ class ZoomSpeakerObserver:
         now = monotonic_ms() if now_ms is None else now_ms
         with self._lock:
             obs, frame = self._observation, self._frame
-        if obs.display_name and not 0 <= now - obs.observed_at_ms <= frame.max_age_ms:
+        if (obs.display_name or obs.recognized_name) and not 0 <= now - obs.observed_at_ms <= frame.max_age_ms:
             return unknown("ocr_stale", now)
         return obs
 

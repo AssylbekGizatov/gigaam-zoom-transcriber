@@ -22,19 +22,25 @@ def test_ocr_names_follow_audio_clock_not_transcription_completion(tmp_path):
     timeline.add_audio("remote", 10000, np.full(80000, 1600), 16000)
     timeline.add(observation(10000))
     timeline.add(observation(10750))
-    timeline.add(observation(11500, None, "unknown", "ocr_confirming"))
-    timeline.add(observation(12250, "Bob", "b"))
+    # First actual OCR reading of the new name before repeated confirmation.
+    timeline.add(SpeakerObservation(12450, "local:zoom-ocr:b", None, "ocr_confirming",
+                                    recognized_name="Bob"))
     timeline.add(observation(13000, "Bob", "b"))
     timeline.add(observation(13750, None, "unknown", "ocr_region_occluded"))
+    # Transcription completes after a different name is already on screen.
+    timeline.add(observation(42000, "Later", "c"))
     segmenter = DesktopSegmenter(timeline)
     segments = segmenter("local:remote", "session", "Do not use", [
         Word(.4, .7, "Первая"), Word(1.4, 1.6, "переход"),
         Word(2.6, 2.8, "Second"), Word(4.1, 4.3, "unknown"),
     ], 10000)
-    assert [s.attribution for s in segments] == [
-        "zoom_ocr_hint", "unattributed_mix", "zoom_ocr_hint", "unattributed_mix"]
-    assert segments[0].display_name == "Алия"
-    assert segments[2].display_name == "Bob"
+    expected = [
+        ("Алия", "Первая", "local:zoom-ocr:a", "zoom_ocr_hint", "nearest_ocr"),
+        ("Bob", "переход Second", "local:zoom-ocr:b", "zoom_ocr_hint", "nearest_ocr"),
+        ("Неизвестно", "unknown", "local:remote", "unattributed_mix", "ocr_unavailable_interval"),
+    ]
+    assert [(s.display_name, s.text, s.speaker_id, s.attribution, s.attribution_reason)
+            for s in segments] == expected
     store = Store(tmp_path / "session.sqlite")
     try:
         store.set_metadata("capture_mode", "desktop_loopback")
@@ -42,8 +48,8 @@ def test_ocr_names_follow_audio_clock_not_transcription_completion(tmp_path):
             store.upsert(segment)
         export_transcript(store, tmp_path / "session.json", "JSON")
         exported = json.loads((tmp_path / "session.json").read_text(encoding="utf-8"))
-        assert exported["segments"][0]["attribution"] == "zoom_ocr_hint"
-        assert exported["segments"][2]["speaker_id"] != exported["segments"][0]["speaker_id"]
+        assert [(s["display_name"], s["text"], s["speaker_id"], s["attribution"], s["attribution_reason"])
+                for s in exported["segments"]] == expected
     finally:
         store.close()
 

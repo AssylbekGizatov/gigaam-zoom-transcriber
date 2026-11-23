@@ -166,11 +166,12 @@ class NameStabilizer:
             self.reset()
             return _unknown(at_ms, reason)
         self._previous = (name, at_ms)
+        digest = hashlib.sha256((self.session_id + "\0" + name).encode("utf-8")).hexdigest()[:20]
+        source_id = "local:zoom-ocr:" + digest
         if (previous is None or previous[0] != name
                 or not 0 < at_ms - previous[1] <= max_gap_ms):
-            return SpeakerObservation(at_ms, UNKNOWN_SOURCE_ID, None, "ocr_confirming", recognized_name=name)
-        digest = hashlib.sha256((self.session_id + "\0" + name).encode("utf-8")).hexdigest()[:20]
-        return SpeakerObservation(at_ms, "local:zoom-ocr:" + digest, name, "ocr_speaker_view_hint")
+            return SpeakerObservation(at_ms, source_id, None, "ocr_confirming", recognized_name=name)
+        return SpeakerObservation(at_ms, source_id, name, "ocr_speaker_view_hint")
 
 
 def region_bounds(bounds: tuple[int, int, int, int], config: VisualSpeakerConfig) -> tuple[int, int, int, int]:
@@ -422,8 +423,8 @@ class VisualSampler:
             # slow first/full-frame debug sample, then decay after warmup.
             self.latency_ms = max(latency, self.latency_ms * .75)
             max_age = adaptive_max_age_ms(self.latency_ms)
-            if latency > max_age:
-                raise VisualProbeError("ocr_stale")
+            # Preserve readable evidence at capture time even if native OCR was
+            # slow. The live indicator checks age separately from ASR history.
             _, reason = parse_ocr_decision(reading.lines)
             if reading.clipped:
                 raise VisualProbeError("ocr_name_clipped")

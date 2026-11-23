@@ -207,10 +207,11 @@ class DesktopController:
                         # this GUI-rate status loop, without latest() age gates.
                         timeline.add(observation)
                         last_observation = observation
-                    audible = timeline.remote_active_now()
-                    self.emit("speaker", {"name": observation.display_name if audible else None,
-                                          "evidence": ("audio_silence" if observation.display_name and not audible
-                                                       else observation.evidence)})
+                    # A displayed name remains useful for remote ASR even
+                    # when amplitude gates or word timestamps drift. Keep the
+                    # actual OCR failure status, not an invented silence error.
+                    self.emit("speaker", {"name": observation.display_name or getattr(observation, "recognized_name", None),
+                                          "evidence": observation.evidence})
                 self.emit("levels", dict(self._levels))
                 if self.pipeline.failure:
                     self.failure = self.pipeline.failure

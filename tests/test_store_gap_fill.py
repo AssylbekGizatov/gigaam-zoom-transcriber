@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from itertools import permutations
+import json
 
 import pytest
 
@@ -134,30 +135,58 @@ def test_changes_are_logged_after_commit_without_names_or_text(store, monkeypatc
         observer.close()
 
 
-@pytest.mark.parametrize("evidence,can_fill", [
-    ("ocr_name_missing", True), ("ocr_region_occluded", True), ("ocr_window_minimized", False),
+@pytest.mark.parametrize("evidence", [
+    "ocr_name_missing", "ocr_region_occluded", "ocr_window_minimized",
+    pytest.param(None, id="no-nearby-samples"),
 ])
-def test_capture_words_keep_original_reason_and_only_fill_temporary_absence(store, evidence, can_fill):
+def test_new_unreadable_interval_remains_unknown_through_storage_and_export(store, evidence, tmp_path):
     import numpy as np
     from gigaam_zoom.desktop_attribution import DesktopSegmenter, Timeline
+    from gigaam_zoom.exports import export_transcript
     from gigaam_zoom.models import Word
     from gigaam_zoom.speaker_observer import SpeakerObservation
+
     timeline = Timeline()
     origin = 10_000
-    timeline.add_audio("remote", origin, np.full(4 * 16000, 300, dtype=np.int16), 16000)
-    for ms in (0, 800, 1500, 2500, 3100):
-        if ms == 1500:
-            timeline.add(SpeakerObservation(origin + ms, "local:zoom-ocr:unknown", None, evidence))
-        else:
+    if evidence is None:
+        # No frames for twelve seconds. Only the outer two words have a
+        # readable frame within five seconds; their text intervals still
+        # bracket the short middle word inside the legacy inference limits.
+        samples = [(800, True), (12900, True)]
+        words = [Word(5.5, 5.7, "раз"), Word(6.7, 6.8, "два"), Word(8, 8.2, "три")]
+    else:
+        samples = [(0, True), (800, True), (1100, False), (1500, False),
+                   (1800, False), (2500, True), (3100, True)]
+        words = [Word(.3, .5, "раз"), Word(1.4, 1.6, "два"), Word(2.6, 2.9, "три")]
+    duration_s = 1 + samples[-1][0] // 1000
+    timeline.add_audio("remote", origin, np.full(duration_s * 16000, 300, dtype=np.int16), 16000)
+    for ms, readable in samples:
+        if readable:
             timeline.add(SpeakerObservation(origin + ms, A.speaker_id, A.display_name, "ocr_speaker_view_hint"))
-    words = [Word(.3, .5, "раз"), Word(1.4, 1.6, "два"), Word(2.6, 2.9, "три")]
+        else:
+            timeline.add(SpeakerObservation(origin + ms, "local:zoom-ocr:unknown", None, evidence))
     segments = DesktopSegmenter(timeline)("local:remote", "session", "", words, origin)
-    assert [row.attribution for row in segments] == ["zoom_ocr_hint", "unattributed_mix", "zoom_ocr_hint"]
+    assert [row.display_name for row in segments] == [A.display_name, "Неизвестно", A.display_name]
     for row in segments:
         store.upsert(row)
-    result = store.segment_by_id(segments[1].id)
-    if can_fill:
-        assert result.attribution == "inferred_gap_fill" and result.display_name == A.display_name
-        assert result.attribution_reason == "temporary_ocr_absence"
-    else:
-        assert result == segments[1]
+    # The short middle row and both gaps fit the old same-neighbour inference
+    # bounds. Genuine loss of the nameplate must survive even the right anchor.
+    assert store.segment_by_id(segments[1].id) == segments[1]
+    destination = tmp_path / "new.json"
+    export_transcript(store, destination, "JSON")
+    record = json.loads(destination.read_text(encoding="utf-8"))["segments"][1]
+    assert (record["display_name"], record["attribution"]) == ("Неизвестно", "unattributed_mix")
+
+
+def test_preexisting_inferred_absence_still_displays_archived_name_and_provenance(store):
+    # Replay raw rows produced by the previous algorithm to build a schema-3
+    # session, then open it through the same read path as a saved transcript.
+    for row in (A, replace(GAP, attribution_reason="temporary_ocr_absence"), C):
+        store.upsert(row)
+    archived = Store(store.path)
+    try:
+        record = archived.segment_by_id(GAP.id)
+        assert (record.display_name, record.attribution, record.attribution_reason) == (
+            A.display_name, "inferred_gap_fill", "temporary_ocr_absence")
+    finally:
+        archived.close()

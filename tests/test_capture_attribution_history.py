@@ -1,10 +1,8 @@
 """Capture-clock evidence, delayed label transitions and ASR backlog regression."""
-from dataclasses import replace
+import hashlib
 import threading
-import time
 
 import numpy as np
-import pytest
 
 from gigaam_zoom.desktop_attribution import DesktopSegmenter, Timeline, UNKNOWN
 from gigaam_zoom.models import AudioPacket, Word
@@ -14,7 +12,8 @@ from gigaam_zoom.store import Store
 
 
 def reading(at, name="Alice", *, confirmed=True, confidence=None):
-    return SpeakerObservation(at, "local:zoom-ocr:" + name if confirmed else "local:zoom-ocr:unknown",
+    source = "local:zoom-ocr:" + hashlib.sha256(("history-test\0" + name).encode("utf-8")).hexdigest()[:20]
+    return SpeakerObservation(at, source,
         name if confirmed else None, "ocr_speaker_view_hint" if confirmed else "ocr_confirming",
         confidence=confidence, recognized_name=None if confirmed else name)
 
@@ -32,14 +31,15 @@ def test_actual_a_to_b_switch_with_one_second_display_delay():
     timeline.add(reading(13000, "Bob", confirmed=False))
     for at in (13750, 14500, 15250, 16000):
         timeline.add(reading(at, "Bob"))
-    # This word precedes the first B screen sample, yet its stable future
-    # support clearly dominates. The very beginning stays ambiguous.
+    # Compare against the word midpoint + 1s. The first readable Bob sample
+    # already qualifies; neither another confirmation nor a majority is needed.
     assert timeline.resolve(12600, 12800).display_name == "Bob"
-    assert timeline.resolve(12050, 12200) == UNKNOWN
-    assert timeline.decide(12050, 12200).reason == "speaker_conflict"
+    assert timeline.resolve(12050, 12200).display_name == "Bob"
+    assert timeline.decide(12050, 12200).reason == "nearest_ocr"
+    assert timeline.resolve(11050, 11200).display_name == "Alice"
 
 
-def test_new_name_after_short_turn_can_confirm_it_but_cannot_cross_next_turn():
+def test_delayed_readable_name_can_label_short_speech_across_acoustic_pauses():
     timeline = Timeline()
     active(timeline, 10000, 1)
     active(timeline, 12000, .5)
@@ -50,28 +50,31 @@ def test_new_name_after_short_turn_can_confirm_it_but_cannot_cross_next_turn():
     timeline.add(reading(13750, "Bob"))
     timeline.add(reading(14500, "Bob"))
     assert timeline.resolve(12100, 12300).display_name == "Bob"
-    # A short earlier turn must not borrow B readings from the next turn.
+    # Activity boundaries do not veto a nearby screen reading: a short phrase
+    # may finish before Zoom has displayed its speaker's name.
     separate = Timeline()
     active(separate, 10000, .5)
     active(separate, 11000, 2)
     separate.add(reading(11100, "Bob", confirmed=False))
     separate.add(reading(11850, "Bob"))
-    assert separate.resolve(10100, 10300) == UNKNOWN
+    assert separate.resolve(10100, 10300).display_name == "Bob"
 
 
-def test_new_unconfirmed_candidate_vetoes_old_winner_without_becoming_a_name():
+def test_first_readable_candidate_is_usable_without_a_second_frame():
     timeline = Timeline()
     active(timeline, 10000, 5)
     for at in (10000, 10750, 11500, 12250):
         timeline.add(reading(at))
     timeline.add(reading(13000, "Bob", confirmed=False))
     decision = timeline.decide(12000, 12200)
-    assert decision.identity == UNKNOWN
-    assert decision.reason == "speaker_conflict"
+    assert decision.identity.display_name == "Bob"
+    assert decision.reason == "nearest_ocr"
     singleton = Timeline()
     active(singleton, 10000, 5)
     singleton.add(reading(13000, "Bob", confirmed=False))
-    assert singleton.resolve(12000, 12200) == UNKNOWN
+    assert singleton.resolve(12000, 12200).display_name == "Bob"
+    assert singleton._entries[0].identity.source_id == reading(13000, "Bob").source_id
+    assert singleton._entries[0].status == "ok"
 
 
 def test_capture_age_not_decode_time_and_raw_confidence_stays_optional(monkeypatch):
@@ -81,16 +84,19 @@ def test_capture_age_not_decode_time_and_raw_confidence_stays_optional(monkeypat
         timeline.add(reading(at))
     assert timeline._entries[0].confidence is None
     assert timeline._entries[0].status == "ok"
-    monkeypatch.setattr("gigaam_zoom.desktop_attribution.monotonic_ms", lambda: 999999999)
+    monkeypatch.setattr("gigaam_zoom.desktop_attribution.time.monotonic", lambda: 999999999)
     assert timeline.resolve(10400, 10600).display_name == "Alice"
     low = Timeline()
     active(low, 10000, 3)
     for at in (10000, 10750, 11500):
         low.add(reading(at, confidence=0))
     assert low.resolve(10400, 10600) == UNKNOWN
+    positive = Timeline()
+    positive.add(reading(11500, confidence=.01))
+    assert positive.resolve(10400, 10600).display_name == "Alice"
 
 
-def test_minimized_or_conflicting_context_is_never_gap_fill_eligible():
+def test_minimized_interval_is_not_backfilled_from_nearby_readable_names():
     timeline = Timeline()
     active(timeline, 10000, 5)
     timeline.add(reading(10000))
@@ -99,10 +105,11 @@ def test_minimized_or_conflicting_context_is_never_gap_fill_eligible():
     timeline.add(SpeakerObservation(11200, "local:zoom-ocr:unknown", None, "ocr_confirming"))
     timeline.add(reading(12000))
     timeline.add(reading(12750))
-    assert timeline.decide(11100, 11400).reason == "explicit_ocr_failure"
+    assert timeline.decide(11100, 11400).reason == "ocr_unavailable_interval"
+    assert timeline.resolve(12000, 12200).display_name == "Alice"
 
 
-def test_grouped_words_recheck_mic_overlap_between_words_and_log_once(monkeypatch):
+def test_grouped_remote_words_keep_readable_name_despite_microphone_activity(monkeypatch):
     timeline = Timeline()
     active(timeline, 10000, 4)
     active(timeline, 10620, .06, "microphone")
@@ -112,13 +119,15 @@ def test_grouped_words_recheck_mic_overlap_between_words_and_log_once(monkeypatc
     monkeypatch.setattr("gigaam_zoom.desktop_attribution.log_attribution", lambda *args, **kwargs: calls.append((args, kwargs)))
     segment = DesktopSegmenter(timeline)("local:remote", "epoch", "", [
         Word(.4, .6, "one"), Word(.7, .9, "two")], 10000)[0]
-    assert segment.attribution == "unattributed_mix"
-    assert segment.attribution_reason == "microphone_overlap"
+    assert segment.display_name == "Alice"
+    assert segment.text == "one two"
+    assert segment.attribution == "zoom_ocr_hint"
+    assert segment.attribution_reason == "nearest_ocr"
     assert len(calls) == 1 and calls[0][1]["segment_id"] == segment.id
-    assert calls[0][0][3] is None
+    assert calls[0][0][3] == "Alice"
 
 
-def test_support_logged_for_whole_segment_without_double_counting_words(monkeypatch):
+def test_grouped_log_keeps_nearest_word_distance_without_redeciding_phrase(monkeypatch):
     timeline = Timeline()
     active(timeline, 10000, 5)
     for at in (10000, 10750, 11500, 12250, 13000):
@@ -128,10 +137,13 @@ def test_support_logged_for_whole_segment_without_double_counting_words(monkeypa
     segments = DesktopSegmenter(timeline)("local:remote", "epoch", "", [
         Word(.4, .6, "one"), Word(.7, .9, "two")], 10000)
     assert len(segments) == len(calls) == 1
-    assert calls[0][0][2] == timeline.decide(10400, 10900).candidates
+    # Word one targets11500 exactly; word two targets11800 (distance300).
+    # A new decision at the whole phrase midpoint would incorrectly log150ms.
+    assert calls[0][0][2] == (("Alice", 0.0),)
+    assert calls[0][1]["score_kind"] == "distance_ms"
 
 
-def test_waits_once_for_capture_lookahead_and_close_unblocks():
+def test_known_name_never_waits_for_confirmation_and_close_unblocks_first_read_wait():
     timeline = Timeline()
     active(timeline, 1000, 4)
     timeline.add(reading(1000))
@@ -150,22 +162,40 @@ def test_waits_once_for_capture_lookahead_and_close_unblocks():
         finished.set()
     thread = threading.Thread(target=run)
     thread.start()
-    assert not finished.wait(.05)
-    timeline.add(reading(2500))
-    timeline.add(reading(3500))
-    assert finished.wait(1)
+    assert finished.wait(.5)
     thread.join(1)
     assert len(result) == 1 and result[0].display_name == "Alice"
     assert len(waits) == 1
     # A final flush cannot wait forever after the observer has stopped.
     stopped = Timeline()
     active(stopped, 1000, 4)
-    stopped.add(reading(1000))
+    # No readable observations: this optional initial wait is released by close.
     waiting = threading.Thread(target=lambda: stopped.wait_for_lookahead(1400, 1600, 10))
     waiting.start()
     stopped.close()
     waiting.join(.5)
     assert not waiting.is_alive()
+
+
+def test_optional_first_read_wait_releases_on_one_recognized_name():
+    timeline = Timeline()
+    finished = threading.Event()
+    result = []
+    def decode():
+        result.extend(DesktopSegmenter(timeline, lookahead_timeout=1)(
+            "local:remote", "e", "", [Word(.4, .6, "first")], 1000))
+        finished.set()
+    thread = threading.Thread(target=decode)
+    thread.start()
+    try:
+        assert not finished.wait(.05)
+        timeline.add(reading(2500, confirmed=False))
+        assert finished.wait(.5)
+        assert len(result) == 1 and result[0].display_name == "Alice"
+    finally:
+        timeline.close()
+        thread.join(1)
+    assert not thread.is_alive()
 
 
 def test_pins_preserve_slow_asr_backlog_but_do_not_retain_unaccepted_hours(tmp_path):
@@ -215,7 +245,7 @@ def test_controller_ingests_every_frame_and_keeps_gui_staleness_out_of_history(t
         def load(self):
             pass
         def transcribe_words(self, samples, rate):
-            return [Word(.9, 1.2, "captured")]
+            return [Word(.9, 1.2, "captured"), Word(1.8, 1.9, "recovered")]
     class Capture:
         metrics = {}
         running = False
@@ -257,9 +287,11 @@ def test_controller_ingests_every_frame_and_keeps_gui_staleness_out_of_history(t
         controller.stop()
         controller.thread.join(3)
         assert not controller.running and controller.failure is None
-        segment = list(controller.store.iter_segments())[0]
-        assert segment.display_name == "Неизвестно"
-        assert segment.attribution_reason == "explicit_ocr_failure"
+        segments = list(controller.store.iter_segments())
+        assert [segment.display_name for segment in segments] == ["Неизвестно", "Alice"]
+        assert segments[0].attribution_reason == "ocr_unavailable_interval"
+        assert segments[1].text == "recovered"
+        assert segments[1].attribution_reason == "nearest_ocr"
     finally:
         controller.stop()
         if controller.thread:

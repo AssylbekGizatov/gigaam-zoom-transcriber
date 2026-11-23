@@ -15,6 +15,18 @@ def _frame():
     return VisualFrame(SpeakerObservation(monotonic_ms(), "local:zoom-ocr:test", "Alice", "ocr_speaker_view_hint"))
 
 
+def test_first_reading_expires_on_display_but_remains_in_history():
+    observer = _observer(_native_exit)
+    history = []
+    observer.subscribe(history.append)
+    first = SpeakerObservation(1000, "local:zoom-ocr:test", None, "ocr_confirming", recognized_name="Alice")
+    observer._publish(VisualFrame(first, max_age_ms=2000), first)
+    assert first.status == "ok" and observer.latest(1100).recognized_name == "Alice"
+    assert observer.latest(3100).evidence == "ocr_stale"
+    assert observer.latest(3100).recognized_name is None
+    assert history == [first]
+
+
 def test_timeline_sink_receives_every_capture_even_when_live_name_expires():
     observer = _observer(_native_exit)
     seen = []
